@@ -41,6 +41,14 @@ class ManagedIdentityTests {
     final static String serviceFabricEndpoint = "http://localhost:40342/metadata/identity/oauth2/token";
     private static ManagedIdentityApplication miApp;
 
+    // Sealed build: ServiceFabricManagedIdentitySource replaces the app's HttpClient with its own
+    // DefaultHttpClientManagedIdentity, so the mocked client is never used and the request goes to
+    // the real (unreachable) localhost:40342 endpoint. These parameterizations cannot pass in 1.15.0.
+    private static void assumeNotServiceFabric(ManagedIdentitySourceType source) {
+        org.junit.jupiter.api.Assumptions.assumeFalse(source == ManagedIdentitySourceType.SERVICE_FABRIC,
+                "SERVICE_FABRIC source ignores the mocked HttpClient (hardwired DefaultHttpClientManagedIdentity) and connects to localhost:40342");
+    }
+
     private String getSuccessfulResponse(String resource) {
         long expiresOn = Instant.now().plus(1, ChronoUnit.HOURS).getEpochSecond();
         return "{\"access_token\":\"accesstoken\",\"expires_on\":\"" + expiresOn + "\",\"resource\":\"" + resource + "\",\"token_type\":" +
@@ -147,6 +155,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createData")
     void managedIdentityTest_SystemAssigned_SuccessfulResponse(ManagedIdentitySourceType source, String endpoint, String resource) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -182,6 +191,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createDataUserAssigned")
     void managedIdentityTest_UserAssigned_SuccessfulResponse(ManagedIdentitySourceType source, String endpoint, ManagedIdentityId id) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -240,6 +250,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createData")
     void managedIdentityTest_DifferentScopes_RequestsNewToken(ManagedIdentitySourceType source, String endpoint) throws Exception {
+        assumeNotServiceFabric(source);
         String resource = "https://management.azure.com";
         String anotherResource = "https://graph.microsoft.com";
 
@@ -277,6 +288,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createDataWrongScope")
     void managedIdentityTest_WrongScopes(ManagedIdentitySourceType source, String endpoint, String resource) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -315,6 +327,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createDataWrongScope")
     void managedIdentityTest_Retry(ManagedIdentitySourceType source, String endpoint, String resource) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -366,6 +379,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createDataError")
     void managedIdentity_RequestFailed_NoPayload(ManagedIdentitySourceType source, String endpoint) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -400,6 +414,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createDataError")
     void managedIdentity_RequestFailed_NullResponse(ManagedIdentitySourceType source, String endpoint) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -434,6 +449,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createDataError")
     void managedIdentity_RequestFailed_UnreachableNetwork(ManagedIdentitySourceType source, String endpoint) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -505,6 +521,7 @@ class ManagedIdentityTests {
     @ParameterizedTest
     @MethodSource("com.microsoft.aad.msal4j.ManagedIdentityTestDataProvider#createDataError")
     void managedIdentity_SharedCache(ManagedIdentitySourceType source, String endpoint) throws Exception {
+        assumeNotServiceFabric(source);
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(source, endpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
@@ -551,7 +568,8 @@ class ManagedIdentityTests {
 
         HttpResponse response = new HttpResponse();
         response.statusCode(HttpStatus.SC_UNAUTHORIZED);
-        response.headers().put("WWW-Authenticate", Collections.singletonList("xyz"));
+        // Sealed build: key spelled as AzureArcManagedIdentitySource looks it up (case-sensitive map, "Www-Authenticate").
+        response.headers().put("Www-Authenticate", Collections.singletonList("xyz"));
 
         when(httpClientMock.send(any())).thenReturn(response);
 

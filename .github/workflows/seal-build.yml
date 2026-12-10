@@ -1,0 +1,87 @@
+# Sealed build: upstream ships no GitHub Actions CI (releases are built on an Azure DevOps
+# Windows agent - the published jar carries Built-By: VssAdministrator, CRLF pom.properties and
+# Temurin 1.8.0_402). This workflow mirrors that: Java 8, `mvn package` in msal4j-sdk on Windows
+# (CRLF checkout changes delombok output line numbers, so the jar must be built on Windows to
+# match), then the JUnit 5 unit suite.
+#
+# The pom pins maven-surefire-plugin 2.10, which predates the JUnit Platform and only runs
+# 3 JUnit3-style methods; the real unit suite (src/test, JUnit 5) is run with surefire 3.2.5
+# invoked explicitly, so the shipped pom.xml stays untouched. Integration tests (*IT, failsafe)
+# need Microsoft lab secrets/KeyVault access and are not run (`package` stops before failsafe).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full unit suite"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: msal4j-sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8.0.402+6"
+          cache: maven
+          cache-dependency-path: msal4j-sdk/pom.xml
+
+      - name: Toolchain
+        run: |
+          java -version
+          mvn -v
+          echo "core.autocrlf=$(git config --get core.autocrlf)"
+
+      - name: Build (mvn package, upstream lifecycle)
+        run: mvn -B -ntp clean package
+
+      - name: Unit tests (JUnit 5 via surefire 3.2.5)
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -ntp org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn -B -ntp org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test
+          fi
+
+      - name: Test summary and skipped-test report
+        if: always()
+        run: |
+          if command -v python >/dev/null 2>&1; then PY=python; else PY=python3; fi
+          "$PY" - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              tot += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), s.get("message") or (s.text or "").strip() or "no reason recorded"))
+          print("=== SUREFIRE SUMMARY: tests=%d passed=%d failures=%d errors=%d skipped=%d ===" % (tot, tot - fail - err - skip, fail, err, skip))
+          for line in skipped:
+              print("SKIPPED " + line)
+          EOF
+
+      - name: Upload jar
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msal4j-jar
+          path: msal4j-sdk/target/msal4j-1.15.0.jar
+          if-no-files-found: error
