@@ -12,10 +12,13 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.net.SocketException;
 import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Instant;
@@ -24,6 +27,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -561,15 +566,16 @@ class ManagedIdentityTests {
         verify(httpClientMock, times(1)).send(any());
     }
 
-    @Test
-    void azureArcManagedIdentity_InvalidAuthHeader() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"WWW-Authenticate", "Www-Authenticate"})
+    void azureArcManagedIdentity_InvalidAuthHeader(String authHeaderKey) throws Exception {
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(ManagedIdentitySourceType.AZURE_ARC, azureArcEndpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
         HttpResponse response = new HttpResponse();
         response.statusCode(HttpStatus.SC_UNAUTHORIZED);
-        // Sealed build: key spelled as AzureArcManagedIdentitySource looks it up (case-sensitive map, "Www-Authenticate").
-        response.headers().put("Www-Authenticate", Collections.singletonList("xyz"));
+        // The WWW-Authenticate header is looked up case-insensitively.
+        response.headers().put(authHeaderKey, Collections.singletonList("xyz"));
 
         when(httpClientMock.send(any())).thenReturn(response);
 
@@ -600,23 +606,22 @@ class ManagedIdentityTests {
         verify(httpClientMock, times(1)).send(any());
     }
 
-    @Test
-    void azureArcManagedIdentityAuthheaderTest() throws Exception {
-        Path path = Paths.get(this.getClass().getResource("/msi-azure-arc-secret.txt").toURI());
+    @ParameterizedTest
+    @ValueSource(strings = {"WWW-Authenticate", "Www-Authenticate"})
+    void azureArcManagedIdentityAuthheaderValidationTest(String authHeaderKey) throws Exception {
         IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(ManagedIdentitySourceType.AZURE_ARC, azureArcEndpoint);
         DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
 
-        // Mock 401 response that returns www-authenticate header
+        //Both a missing file and an invalid path structure should throw an exception
+        Path validPathWithMissingFile = Paths.get(System.getenv("ProgramData")+ "/AzureConnectedMachineAgent/Tokens/secret.key");
+        Path invalidPathWithRealFile = Paths.get(this.getClass().getResource("/msi-azure-arc-secret.txt").toURI());
+
+        // Mock 401 response that returns WWW-Authenticate header
         HttpResponse response = new HttpResponse();
         response.statusCode(HttpStatus.SC_UNAUTHORIZED);
-        response.headers().put("Www-Authenticate", Collections.singletonList("Basic realm=" + path));
+        response.headers().put(authHeaderKey, Collections.singletonList("Basic realm=" + validPathWithMissingFile));
 
         when(httpClientMock.send(expectedRequest(ManagedIdentitySourceType.AZURE_ARC, resource))).thenReturn(response);
-
-        // Mock the response when Authorization header is sent in request
-        HttpRequest expectedRequest = expectedRequest(ManagedIdentitySourceType.AZURE_ARC, resource);
-        expectedRequest.headers().put("Authorization", "Basic secret");
-        when(httpClientMock.send(expectedRequest)).thenReturn(expectedResponse(200, getSuccessfulResponse(resource)));
 
         miApp = ManagedIdentityApplication
                 .builder(ManagedIdentityId.systemAssigned())
@@ -626,11 +631,81 @@ class ManagedIdentityTests {
         // Clear caching to avoid cross test pollution.
         miApp.tokenCache().accessTokens.clear();
 
-        IAuthenticationResult result = miApp.acquireTokenForManagedIdentity(
+        CompletableFuture<IAuthenticationResult> future = miApp.acquireTokenForManagedIdentity(
                 ManagedIdentityParameters.builder(resource)
                         .environmentVariables(environmentVariables)
-                        .build()).get();
+                        .build());
 
-        assertNotNull(result.accessToken());
+        ExecutionException ex = assertThrows(ExecutionException.class, future::get);
+        assertTrue(ex.getCause() instanceof MsalServiceException);
+        assertTrue(ex.getMessage().contains(MsalErrorMessage.MANAGED_IDENTITY_INVALID_FILEPATH));
+
+        response.headers().put(authHeaderKey, Collections.singletonList("Basic realm=" + invalidPathWithRealFile));
+
+        future = miApp.acquireTokenForManagedIdentity(
+                ManagedIdentityParameters.builder(resource)
+                        .environmentVariables(environmentVariables)
+                        .build());
+
+        ex = assertThrows(ExecutionException.class, future::get);
+        assertTrue(ex.getCause() instanceof MsalServiceException);
+        assertTrue(ex.getMessage().contains(MsalErrorMessage.MANAGED_IDENTITY_INVALID_FILEPATH));
+
+        // The content of a file outside the Azure Arc token directory must never be sent to the endpoint.
+        verify(httpClientMock, never()).send(argThat(request -> request.headerValue("Authorization") != null));
+    }
+
+    @Test
+    void azureArcManagedIdentity_PathTraversalOutOfTokenDirectory() throws Exception {
+        IEnvironmentVariables environmentVariables = new EnvironmentVariablesHelper(ManagedIdentitySourceType.AZURE_ARC, azureArcEndpoint);
+        DefaultHttpClient httpClientMock = mock(DefaultHttpClient.class);
+
+        // A challenge path that starts with the Azure Arc token directory but escapes it with "..", pointing at an
+        // existing *.key file elsewhere on disk, must be rejected after normalization and never be read.
+        String tokenDirectory = System.getProperty("os.name").toLowerCase().contains("windows")
+                ? System.getenv("ProgramData") + "/AzureConnectedMachineAgent/Tokens/"
+                : "/var/opt/azcmagent/tokens/";
+        Path keyFileOutsideTokenDirectory = Files.createTempFile("msi-azure-arc-secret", ".key");
+        try {
+            Files.write(keyFileOutsideTokenDirectory, "secret".getBytes(StandardCharsets.UTF_8));
+
+            StringBuilder traversalPath = new StringBuilder(tokenDirectory);
+            for (int i = 0; i < Paths.get(tokenDirectory).getNameCount(); i++) {
+                traversalPath.append("../");
+            }
+            traversalPath.append(keyFileOutsideTokenDirectory.getRoot().relativize(keyFileOutsideTokenDirectory)
+                    .toString().replace('\\', '/'));
+
+            // Mock 401 response that returns WWW-Authenticate header
+            HttpResponse response = new HttpResponse();
+            response.statusCode(HttpStatus.SC_UNAUTHORIZED);
+            response.headers().put("WWW-Authenticate", Collections.singletonList("Basic realm=" + traversalPath));
+
+            when(httpClientMock.send(expectedRequest(ManagedIdentitySourceType.AZURE_ARC, resource))).thenReturn(response);
+
+            miApp = ManagedIdentityApplication
+                    .builder(ManagedIdentityId.systemAssigned())
+                    .httpClient(httpClientMock)
+                    .build();
+
+            // Clear caching to avoid cross test pollution.
+            miApp.tokenCache().accessTokens.clear();
+
+            CompletableFuture<IAuthenticationResult> future = miApp.acquireTokenForManagedIdentity(
+                    ManagedIdentityParameters.builder(resource)
+                            .environmentVariables(environmentVariables)
+                            .build());
+
+            ExecutionException ex = assertThrows(ExecutionException.class, future::get);
+            assertTrue(ex.getCause() instanceof MsalServiceException);
+            MsalServiceException miException = (MsalServiceException) ex.getCause();
+            assertEquals(ManagedIdentitySourceType.AZURE_ARC.name(), miException.managedIdentitySource());
+            assertEquals(MsalError.MANAGED_IDENTITY_FILE_READ_ERROR, miException.errorCode());
+            assertEquals(MsalErrorMessage.MANAGED_IDENTITY_INVALID_FILEPATH, miException.getMessage());
+
+            verify(httpClientMock, never()).send(argThat(request -> request.headerValue("Authorization") != null));
+        } finally {
+            Files.deleteIfExists(keyFileOutsideTokenDirectory);
+        }
     }
 }

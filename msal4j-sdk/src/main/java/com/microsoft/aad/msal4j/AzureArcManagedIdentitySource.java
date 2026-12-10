@@ -14,14 +14,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.Collections;
-import java.util.HashMap;
+import java.util.*;
 
 class AzureArcManagedIdentitySource extends AbstractManagedIdentitySource{
 
-    private final static Logger LOG = LoggerFactory.getLogger(AzureArcManagedIdentitySource.class);
+    private static final Logger LOG = LoggerFactory.getLogger(AzureArcManagedIdentitySource.class);
     private static final String ARC_API_VERSION = "2019-11-01";
     private static final String AZURE_ARC = "Azure Arc";
+    private static final String WINDOWS_PATH = System.getenv("ProgramData") + "/AzureConnectedMachineAgent/Tokens/";
+    private static final String LINUX_PATH = "/var/opt/azcmagent/tokens/";
+    private static final String FILE_EXTENSION = ".key";
+    private static final int MAX_FILE_SIZE_BYTES = 4096;
+    private static final String WWW_AUTHENTICATE_HEADER = "WWW-Authenticate";
 
     private final URI MSI_ENDPOINT;
 
@@ -88,25 +92,33 @@ class AzureArcManagedIdentitySource extends AbstractManagedIdentitySource{
             ManagedIdentityParameters parameters,
             IHttpResponse response) {
 
-        LOG.info("[Managed Identity] Response received. Status code: {response.StatusCode}");
+        LOG.info("[Managed Identity] Response received. Status code: {}", response.statusCode());
 
         if (response.statusCode() == HttpURLConnection.HTTP_UNAUTHORIZED) {
-            if(!response.headers().containsKey("Www-Authenticate")) {
-                LOG.error("[Managed Identity] WWW-Authenticate header is expected but not found.");
-                throw new MsalServiceException(MsalErrorMessage.MANAGED_IDENTITY_NO_CHALLENGE_ERROR, MsalError.MANAGED_IDENTITY_REQUEST_FAILED,
-                        ManagedIdentitySourceType.AZURE_ARC);
-            }
-
-            String challenge = response.headers().get("Www-Authenticate").get(0);
+            String challenge =
+                    readChallengeFrom(response)
+                            .orElseGet(() -> {
+                                LOG.error("[Managed Identity] {} is expected but not found.", WWW_AUTHENTICATE_HEADER);
+                                throw new MsalServiceException(MsalErrorMessage.MANAGED_IDENTITY_NO_CHALLENGE_ERROR, MsalError.MANAGED_IDENTITY_REQUEST_FAILED,
+                                        ManagedIdentitySourceType.AZURE_ARC);
+                            });
             String[] splitChallenge = challenge.split("=");
 
             if (splitChallenge.length != 2) {
-                LOG.error("[Managed Identity] The WWW-Authenticate header for Azure arc managed identity is not an expected format.");
+                LOG.error("[Managed Identity] The {} header for Azure arc managed identity is not an expected format.", WWW_AUTHENTICATE_HEADER);
                 throw new MsalServiceException(MsalErrorMessage.MANAGED_IDENTITY_INVALID_CHALLENGE, MsalError.MANAGED_IDENTITY_REQUEST_FAILED,
                         ManagedIdentitySourceType.AZURE_ARC);
             }
 
-            Path path = Paths.get(splitChallenge[1]);
+            Path path = Paths.get(splitChallenge[1]).normalize();
+
+            validateFile(path);
+
+            if (!path.toFile().exists()) {
+                LOG.error("[Managed Identity] The WWW-Authenticate header specifies a file that does not exist");
+                throw new MsalServiceException(MsalErrorMessage.MANAGED_IDENTITY_INVALID_FILEPATH, MsalError.MANAGED_IDENTITY_FILE_READ_ERROR,
+                        ManagedIdentitySourceType.AZURE_ARC);
+            }
 
             String authHeaderValue = null;
             try {
@@ -136,5 +148,46 @@ class AzureArcManagedIdentitySource extends AbstractManagedIdentitySource{
         }
 
         return super.handleResponse(parameters, response);
+    }
+
+    private Optional<String> readChallengeFrom(IHttpResponse response) {
+        return response.headers()
+                .entrySet()
+                .stream()
+                .filter(entry -> WWW_AUTHENTICATE_HEADER.equalsIgnoreCase(entry.getKey()))
+                .map(Map.Entry::getValue)
+                .flatMap(Collection::stream)
+                .findFirst();
+    }
+
+    private void validateFile(Path path) {
+        String osName = System.getProperty("os.name").toLowerCase();
+        if (!(osName.contains("windows") || osName.contains("linux"))) {
+            LOG.error(String.format("[Managed Identity] Unsupported platform: %s", osName));
+            throw new MsalServiceException(MsalErrorMessage.MANAGED_IDENTITY_PLATFORM_NOT_SUPPORTED, MsalError.MANAGED_IDENTITY_FILE_READ_ERROR,
+                    ManagedIdentitySourceType.AZURE_ARC);
+        }
+
+        if (isValidWindowsPath(path) || isValidLinuxPath(path)) {
+            if (path.toFile().length() > MAX_FILE_SIZE_BYTES) {
+                LOG.error(String.format("[Managed Identity] File is larger than %s bytes.", MAX_FILE_SIZE_BYTES));
+                throw new MsalServiceException(MsalErrorMessage.MANAGED_IDENTITY_INVALID_FILEPATH, MsalError.MANAGED_IDENTITY_FILE_READ_ERROR,
+                        ManagedIdentitySourceType.AZURE_ARC);
+            }
+        } else {
+            LOG.error("[Managed Identity] Invalid filepath.");
+            throw new MsalServiceException(MsalErrorMessage.MANAGED_IDENTITY_INVALID_FILEPATH, MsalError.MANAGED_IDENTITY_FILE_READ_ERROR,
+                    ManagedIdentitySourceType.AZURE_ARC);
+        }
+
+        LOG.info("[Managed Identity] Path passed validation.");
+    }
+
+    private boolean isValidWindowsPath(Path path) {
+        return path.startsWith(WINDOWS_PATH) && path.toString().toLowerCase().endsWith(FILE_EXTENSION);
+    }
+
+    private boolean isValidLinuxPath(Path path) {
+        return path.startsWith(LINUX_PATH) && path.toString().toLowerCase().endsWith(FILE_EXTENSION);
     }
 }
